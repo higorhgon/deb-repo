@@ -1,0 +1,114 @@
+name: Repositório
+
+on:
+  push:
+    branches: [main]
+  # Pega os commits novos dos apps
+  schedule:
+    - cron: "0 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  REPO_NAME: higorhgon
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  build:
+    # Uma release por distro: os binários de uma não servem na outra
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: trixie
+            image: debian:13
+            title: Debian 13 (trixie)
+          - distro: noble
+            image: ubuntu:24.04
+            title: Ubuntu 24.04 (noble)
+    name: ${{ matrix.title }}
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    concurrency:
+      group: repositorio-${{ matrix.distro }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+    env:
+      RELEASE_TAG: ${{ matrix.distro }}
+    steps:
+      - name: Instalar ferramentas
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            git gh ca-certificates dpkg-dev apt-utils xz-utils >/dev/null
+
+      - uses: actions/checkout@v4
+
+      # O Qt, a QXmpp e o Botan compilados pelas receitas. Só é salvo de novo
+      # quando algo foi compilado, para não subir o Qt inteiro todo dia.
+      - name: Restaurar o cache de compilação
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache
+          key: deb-build-cache-${{ matrix.distro }}-${{ github.run_id }}
+          restore-keys: |
+            deb-build-cache-${{ matrix.distro }}-
+
+      - name: Baixar o repositório publicado
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "Repositório apt (${{ matrix.title }})" \
+              --notes "Pacotes do repositório $REPO_NAME para ${{ matrix.title }}. Veja o README para usar."
+          fi
+          mkdir -p repo
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir repo \
+            --pattern '*.deb' --pattern 'Packages*' --pattern 'Release' || true
+
+      - name: Compilar
+        run: ./build.sh repo
+
+      - name: Salvar o cache de compilação
+        if: hashFiles('repo/.changed') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .cache
+          key: deb-build-cache-${{ matrix.distro }}-${{ github.run_id }}
+
+      - name: Publicar
+        run: |
+          cd repo
+          if [ ! -e .changed ]; then
+            echo "Nada mudou"
+            exit 0
+          fi
+          rm .changed
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json assets --jq '.assets[].name' >../assets.txt
+          # Os pacotes novos primeiro, para o índice não apontar para o que
+          # ainda não subiu
+          for file in *.deb; do
+            if ! grep -qxF "$file" ../assets.txt; then
+              gh release upload "$RELEASE_TAG" "$file" --repo "$GITHUB_REPOSITORY"
+            fi
+          done
+          gh release upload "$RELEASE_TAG" Packages Packages.gz Packages.xz Release \
+            --repo "$GITHUB_REPOSITORY" --clobber
+          # Apaga o que saiu do repositório
+          while read -r asset; do
+            if [ ! -e "$asset" ]; then
+              gh release delete-asset "$RELEASE_TAG" "$asset" --repo "$GITHUB_REPOSITORY" --yes
+            fi
+          done <../assets.txt
+
+      - name: Conferir falhas
+        run: |
+          if [ -e repo/.failed ]; then
+            echo "::error::Pacotes que não compilaram: $(paste -sd ' ' repo/.failed)"
+            exit 1
+          fi

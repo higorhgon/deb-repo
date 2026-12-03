@@ -1,0 +1,6 @@
+# Pacotes do repositório: nome do pacote principal, repositório git do app
+# (url#branch para outro branch que não o padrão) e caminho da receita nele.
+# A receita é um script que imprime a versão com --version e, com um
+# diretório, compila e deixa ali os .deb (veja o README).
+omajim   https://github.com/higorhgon/omajim.git   packaging/deb/build
+omapass  https://github.com/higorhgon/omapass.git  packaging/deb/build
